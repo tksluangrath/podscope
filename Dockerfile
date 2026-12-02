@@ -1,8 +1,6 @@
 FROM python:3.11-slim
 
-# ponytail: default-jdk-headless, not default-jdk — pulls the same JVM
-# without X11/fontconfig GUI deps (hard Depends, --no-install-recommends
-# doesn't help), which is >100 fewer packages for a headless pipeline.
+# Headless JDK skips 100+ GUI packages.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     default-jdk-headless ffmpeg git && rm -rf /var/lib/apt/lists/*
 

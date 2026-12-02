@@ -1,17 +1,4 @@
-"""Orchestration layer: wires ingest -> transcribe -> registry -> metrics -> db
-into a single-video pipeline and a CLI over it.
-
-`_remap_segment_ids`, `_assign_entity_ids`, and `_merge_nlp` are pure
-functions with no I/O, so they're unit tested directly (tests/test_run.py).
-`_preflight_check`, `process_video`, `process_batch`, `process_playlist`, and
-`main` glue those pure functions to real Spark/Ollama/yt-dlp/whisper calls --
-they're exercised only by a manual end-to-end run, not pytest, since testing
-them fully would mean mocking every I/O boundary for no real coverage gain
-over the pure-function tests plus the E2E smoke run. `process_playlist`'s own
-per-episode continue-past-failure loop and sentinel printing are worth
-testing in isolation though, with `expand_playlist`/`process_video` mocked
-out -- see tests/test_run.py.
-"""
+"""Pipeline CLI: download -> transcribe -> NLP -> metrics -> Iceberg."""
 
 from __future__ import annotations
 
@@ -27,8 +14,7 @@ from src.processors import registry
 from src.processors.abstractive import AbstractiveSummarizer
 from src.processors.topics import TopicSegmenter
 
-# ponytail: honor OLLAMA_HOST (set by docker-compose.yml to reach the host's
-# Ollama from inside the container); defaults to localhost for bare-host runs.
+# docker-compose.yml sets OLLAMA_HOST to reach Ollama on the host.
 OLLAMA_URL = f"{os.environ.get('OLLAMA_HOST', 'http://localhost:11434')}/api/tags"
 
 
@@ -38,28 +24,19 @@ def _remap_segment_ids(segments: list[dict], offset: int) -> list[dict]:
 
 
 def _assign_entity_ids(entities: list[dict], offset: int) -> list[dict]:
-    """New dicts with entity_id = local enumeration index + offset.
-    Does not touch segment_id -- that's already global by the time
-    entities reach this function.
-    """
+    """New dicts with entity_id = index + offset."""
     return [{**e, "entity_id": i + offset} for i, e in enumerate(entities)]
 
 
 def _merge_nlp(segments: list[dict], nlp_results: dict[str, list[dict]]) -> list[dict]:
-    """Join each processor's per-segment output onto the base segment dict,
-    then call metrics.compute_all() per segment. Entities are not merged
-    here -- they stay a separate list handled by the caller.
-    """
+    """Join each processor's output onto its segment and add metrics.
+    Entities stay a separate list."""
     extractive_by_id = {r["segment_id"]: r for r in nlp_results["extractive_summary"]}
     topics_by_id = {r["segment_id"]: r for r in nlp_results["topic_segmenter"]}
     abstractive_by_id = {r["segment_id"]: r for r in nlp_results["abstractive_summary"]}
 
-    # compression_ratio needs the text actually fed to the LLM, not any one
-    # segment's own fragment. abstractive_summary produces one summary per
-    # topic group (see AbstractiveSummarizer), so comparing its length
-    # against a single ~2-4s segment's word count made compression_ratio
-    # come out *above* 1.0 (a "compression" that's really an expansion)
-    # whenever a topic spanned more than a couple segments.
+    # Score each topic summary against the whole topic's text, the same text
+    # the LLM saw. Scoring against one short segment gave ratios above 1.0.
     topic_texts: dict[str | None, list[str]] = {}
     for seg in segments:
         label = topics_by_id.get(seg["segment_id"], {}).get("topic_label")
@@ -94,9 +71,7 @@ def _merge_nlp(segments: list[dict], nlp_results: dict[str, list[dict]]) -> list
 
 
 def _preflight_check() -> None:
-    """Verify Ollama and en_core_web_sm are available before any expensive
-    work (download/transcribe) starts.
-    """
+    """Fail fast if Ollama or the spaCy model is missing."""
     try:
         urllib.request.urlopen(OLLAMA_URL, timeout=5)
     except Exception as e:
@@ -111,14 +86,9 @@ def _preflight_check() -> None:
 
 
 def process_video(url: str, spark, model_size: str) -> None:
-    """Full single-video pipeline. Step order (4 before 5) matters: remapping
-    segment_id to a global value before registry.run_all() means every
-    processor's output -- including entities' segment_id -- already carries
-    the global ID, with no second remap needed later.
-    """
-    # ponytail: cheap no-network check before paying for a full download --
-    # matters for batch restarts, where every already-done video would
-    # otherwise be re-downloaded just to be thrown away by the check below.
+    """Process one video. Segment ids are made global before the NLP step,
+    so entity rows get the global id too."""
+    # Skip done videos before downloading (matters when a batch restarts).
     peeked_id = ingest.peek_video_id(url)
     if peeked_id is not None and db.video_exists(spark, peeked_id):
         print(f"Video {peeked_id} already processed, skipping.")
@@ -150,49 +120,26 @@ def process_video(url: str, spark, model_size: str) -> None:
     db.write_video(spark, video_id, url, title, datetime.now(timezone.utc))
 
 
-def process_batch(urls_file: str, spark, model_size: str) -> list[tuple[str, str | None]]:
-    """Process every URL in urls_file, continuing past per-URL failures.
-    Returns list of (url, error_message_or_None).
-    """
-    urls = [line.strip() for line in open(urls_file) if line.strip()]
-
+def process_urls(urls: list[str], spark, model_size: str) -> list[tuple[str, str | None]]:
+    """Process each URL, continuing past failures. Returns (url, error or None).
+    Prints a PODSCOPE_EPISODE_DONE line per URL for the TUI's progress view."""
     results: list[tuple[str, str | None]] = []
-    for url in urls:
+    for i, url in enumerate(urls, start=1):
+        video_id = ingest.peek_video_id(url) or "unknown"
         try:
             process_video(url, spark, model_size)
             results.append((url, None))
+            status = "ok"
         except Exception as e:
             print(f"Failed to process {url}: {e}")
             results.append((url, str(e)))
+            status = "failed"
+        print(f"PODSCOPE_EPISODE_DONE {i}/{len(urls)} {video_id} {status}")
     return results
 
 
 def process_playlist(url: str, spark, model_size: str) -> list[tuple[str, str | None]]:
-    """Expand url into its episodes (src.ingest.expand_playlist) and process
-    each one, continuing past per-episode failures exactly like
-    process_batch does for a pre-built URL list -- same failure policy, not
-    a second one invented for playlists.
-
-    Prints a PODSCOPE_EPISODE_DONE sentinel after every episode, success or
-    failure, for src/tui.py's stdout-line parser to pick up (same mechanism
-    it already uses for "[download]" and "already processed" -- see
-    tui.py's run_pipeline).
-    """
-    urls = ingest.expand_playlist(url)
-    total = len(urls)
-
-    results: list[tuple[str, str | None]] = []
-    for i, video_url in enumerate(urls, start=1):
-        video_id = ingest.peek_video_id(video_url) or "unknown"
-        try:
-            process_video(video_url, spark, model_size)
-            results.append((video_url, None))
-            print(f"PODSCOPE_EPISODE_DONE {i}/{total} {video_id} ok")
-        except Exception as e:
-            print(f"Failed to process {video_url}: {e}")
-            results.append((video_url, str(e)))
-            print(f"PODSCOPE_EPISODE_DONE {i}/{total} {video_id} failed")
-    return results
+    return process_urls(ingest.expand_playlist(url), spark, model_size)
 
 
 def _print_batch_summary(results: list[tuple[str, str | None]]) -> None:
@@ -208,25 +155,21 @@ def main() -> None:
     group.add_argument("--url", type=str, help="Single video URL")
     group.add_argument("--urls-file", type=str, help="Newline-separated file of URLs")
     parser.add_argument("--warehouse", type=str, default="data/iceberg")
-    # ponytail: "tiny" over "base" is a measured, named accuracy tradeoff
-    # (more transcription errors, especially uncommon words/accents) traded
-    # for closing the 5-minute single-video wall-clock budget -- see
-    # BENCHMARKS.md for the before/after numbers this was picked from.
+    # "tiny" is less accurate than "base" but keeps one video under 5 minutes (docs/BENCHMARKS.md).
     parser.add_argument("--model-size", type=str, default="tiny")
     parser.add_argument("--topic-std-multiplier", type=float, default=1.0)
-    parser.add_argument("--llm-model", type=str, default="llama3")
+    parser.add_argument("--llm-model", type=str, default=None)
     args = parser.parse_args()
 
     _preflight_check()
 
     spark = db.build_spark(args.warehouse)
     try:
-        if args.topic_std_multiplier != 1.0:
-            for p in registry.PROCESSORS:
-                if isinstance(p, TopicSegmenter):
-                    p.std_multiplier = args.topic_std_multiplier
+        for p in registry.PROCESSORS:
+            if isinstance(p, TopicSegmenter):
+                p.std_multiplier = args.topic_std_multiplier
 
-        if args.llm_model != "llama3":
+        if args.llm_model:
             registry.PROCESSORS = [
                 AbstractiveSummarizer(model=args.llm_model) if isinstance(p, AbstractiveSummarizer) else p
                 for p in registry.PROCESSORS
@@ -238,7 +181,9 @@ def main() -> None:
             else:
                 process_video(args.url, spark, args.model_size)
         else:
-            _print_batch_summary(process_batch(args.urls_file, spark, args.model_size))
+            with open(args.urls_file) as f:
+                urls = [line.strip() for line in f if line.strip()]
+            _print_batch_summary(process_urls(urls, spark, args.model_size))
     finally:
         spark.stop()
 

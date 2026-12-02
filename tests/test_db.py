@@ -1,14 +1,5 @@
-# ponytail: these tests are order-dependent BY DESIGN. They share ONE
-# module-scoped SparkSession + ONE temp Iceberg warehouse for the whole file
-# (building a SparkSession with spark.jars.packages resolves a jar over the
-# network/Ivy cache every time -- doing that once per test instead of once
-# per file would multiply that cost 9x and flake). Later tests rely on state
-# earlier tests leave behind (e.g. read_max_id returning -1 on an empty
-# table only works if that test runs BEFORE anything writes to that table).
-#
-# DO NOT reorder these tests. DO NOT run this file with pytest-randomly or
-# any other test-order-randomizing plugin. DO NOT run this file with
-# pytest-xdist / parallelized -- it will break.
+# These tests share one SparkSession and one temp warehouse, and run in order.
+# Later tests depend on earlier ones. Don't shuffle or parallelize this file.
 from __future__ import annotations
 
 import tempfile

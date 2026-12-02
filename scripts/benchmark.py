@@ -13,24 +13,36 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
 from src import db, ingest, transcribe
 from src.processors import registry
-from src.processors.abstractive import OLLAMA_RESIDENT_CEILING_GB, ollama_resident_gb
 from src.run import _assign_entity_ids, _merge_nlp, _remap_segment_ids
 
-# ponytail: one fixed video for every benchmark run, ever -- comparing two
-# runs of *different* videos would just be measuring video length, not the
-# pipeline. Rice University speech, 18:15 -- inside the 15-25 min "typical
-# episode" range and already cached locally so download timing reflects a
-# real (not synthetic) yt-dlp call.
+# Always the same video (18 min speech) so runs are comparable.
 SAMPLE_VIDEO_URL = "https://www.youtube.com/watch?v=WZyRbnpGyzQ"
 SAMPLE_VIDEO_ID = "WZyRbnpGyzQ"
 
 WALL_CLOCK_BUDGET_SECONDS = 5 * 60
+OLLAMA_RESIDENT_CEILING_GB = 6.0  # leaves room for Spark/spaCy/Whisper on a 16GB Mac
+
+
+def ollama_resident_gb(model: str) -> float:
+    """GB that `ollama ps` reports for model, or 0.0 if it isn't loaded."""
+    try:
+        out = subprocess.run(["ollama", "ps"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return 0.0
+    for line in out.splitlines():
+        if line.split()[:1] == [model]:  # exact name match: llama3.2:1b != llama3.2:latest
+            m = re.search(r"([\d.]+)\s*GB", line)
+            if m:
+                return float(m.group(1))
+    return 0.0
 
 
 def _reset_video(spark, video_id: str) -> None:

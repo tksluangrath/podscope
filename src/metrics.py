@@ -2,7 +2,7 @@
 
 from sentence_transformers import SentenceTransformer, util
 
-_MODEL: SentenceTransformer | None = None  # ponytail: lazy-loaded so importing this module doesn't trigger a model download
+_MODEL: SentenceTransformer | None = None  # loaded on first use
 
 
 def compression_ratio(original: str, summary: str) -> float | None:
