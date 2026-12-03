@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -174,12 +176,7 @@ class VideoDetailScreen(Screen):
             spark = db.build_spark("data/iceberg")
             try:
                 segs = db.read_segments(spark, self.video_id)
-                agg = segs.selectExpr(
-                    "count(*) as n",
-                    "count(distinct topic_label) as topics",
-                    "avg(compression_ratio) as avg_cr",
-                    "avg(semantic_similarity) as avg_sim",
-                ).collect()[0]
+                agg = _segment_stats(segs)
                 topic_rows = (
                     segs.groupBy("topic_label")
                     .agg(
@@ -209,9 +206,7 @@ class VideoDetailScreen(Screen):
 
         lines = [
             f"Segments: {agg['n']} · Topics: {agg['topics']}",
-            f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
-            if agg["avg_cr"] is not None and agg["avg_sim"] is not None
-            else "",
+            _avg_line(agg),
             "",
             "Top entities:",
         ]
@@ -227,6 +222,21 @@ class VideoDetailScreen(Screen):
             lines.append(f"  ... {len(topic_rows) - self.MAX_TOPICS_SHOWN} more topics not shown")
 
         self.app.call_from_thread(status.update, "\n".join(lines))
+
+
+def _segment_stats(segs):
+    return segs.selectExpr(
+        "count(*) as n",
+        "count(distinct topic_label) as topics",
+        "avg(compression_ratio) as avg_cr",
+        "avg(semantic_similarity) as avg_sim",
+    ).collect()[0]
+
+
+def _avg_line(agg) -> str:
+    if agg["avg_cr"] is None or agg["avg_sim"] is None:
+        return ""
+    return f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
 
 
 def _fmt_time(seconds: float) -> str:
@@ -287,7 +297,6 @@ class PodscoreApp(App):
     def __init__(self) -> None:
         super().__init__()
         self._url_kind: str | None = None
-        self._current_url: str | None = None
         self._start_time: float = 0.0
         self._phase: str = ""
         self._timer = None
@@ -324,8 +333,7 @@ class PodscoreApp(App):
         elif event.button.id == "btn-quit":
             self.exit()
         elif event.button.id == "btn-cancel":
-            self.workers.cancel_all()
-            await self._reset_to_idle()
+            await self.action_cancel()
         elif event.button.id in ("btn-retry", "btn-analyze-another"):
             await self._reset_to_idle()
 
@@ -337,7 +345,6 @@ class PodscoreApp(App):
             return
         error.update("")
         self._url_kind = kind
-        self._current_url = url
         await self._start_running(url)
 
     # -- RUNNING ----------------------------------------------------------
@@ -384,9 +391,6 @@ class PodscoreApp(App):
 
     @work(exclusive=True, thread=True)
     def run_pipeline(self, url: str, kind: str) -> None:
-        import subprocess
-        import sys
-
         succeeded: list[str] = []
         episode_total = 0
         episode_failed = 0
@@ -505,12 +509,7 @@ class PodscoreApp(App):
             try:
                 all_segs = db.read_segments(spark)
                 segs = all_segs.filter(all_segs.video_id.isin(ids))
-                agg = segs.selectExpr(
-                    "count(*) as n",
-                    "count(distinct topic_label) as topics",
-                    "avg(compression_ratio) as avg_cr",
-                    "avg(semantic_similarity) as avg_sim",
-                ).collect()[0]
+                agg = _segment_stats(segs)
                 divergent = (
                     segs.filter("semantic_similarity is not null")
                     .orderBy("semantic_similarity")
@@ -536,9 +535,7 @@ class PodscoreApp(App):
 
         lines = [
             f"Segments: {agg['n']} · Topics: {agg['topics']} · Entities: {n_entities} unique",
-            f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
-            if agg["avg_cr"] is not None and agg["avg_sim"] is not None
-            else "",
+            _avg_line(agg),
         ]
         if divergent:
             d = divergent[0]

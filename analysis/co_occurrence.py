@@ -1,12 +1,5 @@
-"""Standalone cross-video entity co-occurrence analysis. Run manually/
-separately from src/run.py, after multiple videos have been processed --
-NOT part of the main ingest pipeline. Reads the entities table, computes
-which entity PAIRS co-occur within the same segment across the corpus, and
-overwrites the co_occurrences table. No automated tests for this file by
-design -- verified via a manual runbook against the real warehouse (see
-project planning docs), matching this project's decision to keep Spark
-test infrastructure to one file (tests/test_db.py) only.
-"""
+"""Cross-video entity co-occurrence. Run by hand after several videos are processed;
+not part of src/run.py. Rewrites the co_occurrences table. No automated tests."""
 from __future__ import annotations
 
 import argparse
@@ -18,19 +11,10 @@ from src.db import build_spark, read_entities, write_co_occurrences
 
 
 def compute_co_occurrences(entities_df: DataFrame) -> DataFrame:
-    """Self-join entities on segment_id to find (entity_a, entity_b) pairs
-    co-occurring in the same segment, entity_a strictly < entity_b
-    alphabetically. Dedups on (segment_id, entity_text) BEFORE the join,
-    dropping entity_type entirely -- this is what prevents a self-pair when
-    the same entity_text is tagged under two different entity_types in one
-    segment (e.g. "Pixar" as both ORG and PERSON). segment_id is globally
-    unique across videos per the schema, so joining on segment_id alone is
-    sufficient -- no separate video_id equality condition needed.
-
-    Returns the FULL, UNFILTERED aggregation -- video_count (countDistinct
-    video_id) and segment_count (count) per pair. --min-videos filtering
-    happens only in main(), never here, so this function stays
-    independently callable regardless of CLI concerns."""
+    """(entity_a < entity_b) pairs that share a segment, with video_count and
+    segment_count. Unfiltered. Dedups on (segment_id, entity_text) first, dropping
+    entity_type, so "Pixar" tagged as ORG and PERSON doesn't pair with itself.
+    segment_id is globally unique, so no video_id join condition is needed."""
     dedup = entities_df.select("segment_id", "video_id", "entity_text").distinct()
 
     left, right = dedup.alias("a"), dedup.alias("b")
@@ -52,13 +36,7 @@ def compute_co_occurrences(entities_df: DataFrame) -> DataFrame:
 
 
 def main() -> None:
-    """CLI: --min-videos (default 2, filters what gets WRITTEN to
-    co_occurrences), --top-n (default 30, filters ONLY what gets PRINTED to
-    stdout -- never affects what's persisted), --warehouse (default
-    data/iceberg). Overwrites co_occurrences each run (via
-    write_co_occurrences's overwrite semantics) -- never appends, since
-    counts are a function of the ENTIRE current entities table, recomputed
-    from scratch."""
+    """--min-videos filters what is written; --top-n only limits what is printed."""
     parser = argparse.ArgumentParser(description="Cross-video entity co-occurrence analysis")
     parser.add_argument("--min-videos", type=int, default=2)
     parser.add_argument("--top-n", type=int, default=30)
