@@ -8,11 +8,11 @@ version = "0.1.0"
 description = "Local, zero-cost multi-video NLP analysis pipeline for YouTube"
 requires-python = ">=3.11"
 dependencies = [
-    "sentence-transformers==5.3.0",
+    "sentence-transformers==5.6.0",
     "spacy==3.8.14",
     "pytextrank==3.3.0",
     "langchain-ollama==1.0.1",
-    "pyspark==3.5.1",
+    "pyspark==3.5.8",
     "yt-dlp==2026.7.4",
     "faster-whisper==1.2.1",
     "pandas==2.3.2",

@@ -3,7 +3,7 @@
 Calls the actual pipeline (download, transcribe, NLP, Ollama summarization,
 Iceberg write) against the fixed sample video -- real network, real
 faster-whisper, real Ollama. Skipped by default, same convention as
-process_video/process_batch/main in src/run.py: those are "exercised only
+process_video/process_urls/main in src/run.py: those are "exercised only
 by a manual end-to-end run, not pytest" because there's no real coverage
 gain from mocking every I/O boundary, and this test has the same shape.
 

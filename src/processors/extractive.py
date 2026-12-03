@@ -8,9 +8,6 @@ class ExtractiveSummarizer(NLPProcessor):
     name = "extractive_summary"
 
     def __init__(self):
-        # ponytail: defer — duplicate spaCy load across extractive.py/entities.py
-        # → shared lazy loader → add if profiling shows it costs meaningfully
-        # more than the ~1-2s it costs once per process today.
         self._nlp = spacy.load("en_core_web_sm")
         self._nlp.add_pipe("textrank")
 

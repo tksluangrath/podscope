@@ -1,202 +1,107 @@
 # Podscope
 
-A local, zero-cost multi-video NLP analysis pipeline. Point it at YouTube
-videos and it transcribes them, segments the transcript into topics, runs
-extractive summarization, named entity recognition, and topic-grouped
-abstractive summarization, scores how much each summary technique
-preserves or compresses the original meaning, and stores everything in an
-Apache Iceberg lakehouse for cross-video entity co-occurrence analysis
-(browsable as a graph in Neo4j).
+Podscope turns YouTube videos into searchable notes. It downloads the audio, transcribes it, splits the transcript into topics, and summarizes each topic. It also pulls out names of people, places, and companies, and tracks which ones show up together across videos.
 
-No paid APIs: transcription runs on [faster-whisper](https://github.com/SYSTRAN/faster-whisper),
-abstractive summarization runs on a local [Ollama](https://ollama.com) model.
+Everything runs on your own computer. There are no paid APIs.
 
-## Pipeline
+![Podscope terminal app](docs/podscope_tui.gif)
 
-```mermaid
-flowchart LR
-    A[YouTube URL] -->|yt-dlp| B[Audio]
-    B -->|faster-whisper| C[Transcript segments]
-    C --> D3[Adaptive topic\nsegmentation]
-    D3 --> D1[Extractive summary\nspaCy + PyTextRank]
-    D3 --> D2[Named entities\nspaCy NER]
-    D3 --> D4[Abstractive summary\nOllama LLM, per topic group]
-    D1 --> E[Metrics]
-    D4 --> E[Metrics]
-    E --> F[(Apache Iceberg\nvia PySpark)]
-    D2 --> F
-    D3 --> F
-    F --> G[Cross-video\nco-occurrence analysis]
-    G --> N[(Neo4j\ngraph visualization)]
-```
+## What it does
 
-Topic segmentation runs first and groups contiguous segments by embedding
-similarity, using a **per-video adaptive threshold** (`mean + std_multiplier
-* stdev` of that video's own adjacent-segment distances, see
-[`src/processors/topics.py`](src/processors/topics.py)) instead of one fixed
-cutoff — short conversational segments and long-form narration have very
-different similarity distributions, so a fixed threshold either
-over-splits or under-splits depending on the video. Abstractive
-summarization then runs once per topic group (not once per raw ASR
-segment) so the LLM sees a whole topic's dialogue instead of a
-few-word fragment with no context.
-
-## Compression ratio algorithm
-
-Each topic group's abstractive summary is scored against the transcript
-text it was actually generated from — the concatenated text of every
-segment in that topic — by word-count ratio, how much shorter the summary
-is than its source:
-
-```mermaid
-flowchart TD
-    S["topic_original_text\n(all segments in the topic, joined)"] --> WC1["word count\nlen(text.split())"]
-    AS["abs_summary\n(Ollama output, one per topic group)"] --> WC2["word count\nlen(summary.split())"]
-    WC1 --> R{"original empty?"}
-    R -->|yes| N["None"]
-    R -->|no| C["compression_ratio =\nword_count(summary) / word_count(original)"]
-    WC2 --> C
-```
-
-`compression_ratio(original, summary)` in [`src/metrics.py`](src/metrics.py):
-
-```python
-def compression_ratio(original: str, summary: str) -> float | None:
-    if not original.strip():
-        return None
-    return len(summary.split()) / len(original.split())
-```
-
-A lower ratio means more aggressive compression (e.g. `0.15` = the summary
-is 15% the length of the topic's original text). It's computed only for
-the abstractive summary — the extractive summary is a selected sentence
-lifted verbatim from the transcript, not a generated compression, so
-comparing it the same way isn't meaningful.
-
-Every segment in a topic group stores the same `abs_summary` and the same
-`compression_ratio` (computed once per topic, not once per segment) —
-`_merge_nlp` in [`src/run.py`](src/run.py) builds each topic's full
-original text before scoring, since scoring the topic-level summary
-against any *one* segment's own few-word fragment inflates the ratio well
-past 1.0.
-
-This is one of three quality metrics computed by `metrics.compute_all()`,
-alongside `semantic_similarity` (embedding cosine similarity between the
-segment-level extractive summary and the topic-level abstractive summary,
-via `sentence-transformers` — note the two operate at different
-granularities) and `textrank_score` (the extractive summary's PyTextRank
-sentence score).
+1. **Download** the audio with yt-dlp.
+2. **Transcribe** it with faster-whisper.
+3. **Split into topics** by comparing sentence embeddings. A new topic starts when the text changes a lot compared to that video's normal pace.
+4. **Summarize** in two ways:
+   - Extractive: picks the best sentence with spaCy and PyTextRank.
+   - Abstractive: writes a short summary of each topic with a local Ollama model.
+5. **Find entities** (people, organizations, places, dates, products) with spaCy.
+6. **Score the summaries**:
+   - Compression ratio: summary length divided by topic length. Lower means shorter.
+   - Semantic similarity: how close the two summaries are in meaning.
+   - TextRank score: how strongly PyTextRank ranked the chosen sentence.
+7. **Save everything** to Apache Iceberg tables with PySpark.
+8. **Compare videos**: count which entities appear together across videos, and view them as a graph in Neo4j.
 
 ## Project layout
 
-```mermaid
-flowchart TD
-    subgraph src["src/"]
-        ingest["ingest.py\nyt-dlp download + hostname validation"]
-        transcribe["transcribe.py\nfaster-whisper transcription"]
-        metrics["metrics.py\ncompression_ratio, semantic_similarity, textrank_score"]
-        db["db.py\nPySpark + Iceberg read/write\n(only file that imports pyspark)"]
-        run["run.py\norchestration: ingest -> transcribe -> NLP -> metrics -> db"]
-        tui["tui.py\nTextual TUI: submit URLs, browse history\nand per-video topic detail"]
-        subgraph processors["src/processors/"]
-            base["base.py\nNLPProcessor interface"]
-            registry["registry.py\ndispatches all 4 processors;\nthreads topic_label into\nabstractive_summary's input"]
-            extractive["extractive.py\nspaCy + PyTextRank extractive summary"]
-            entities["entities.py\nspaCy NER"]
-            topics["topics.py\nadaptive topic segmentation"]
-            abstractive["abstractive.py\nOllama-backed abstractive summary,\none call per topic group"]
-        end
-    end
-    subgraph analysis["analysis/"]
-        co_occurrence["co_occurrence.py\ncross-video entity co-occurrence\n(run separately from run.py)"]
-        graph_load["graph_load.py\nmirrors entities + co_occurrences\ninto Neo4j (run separately)"]
-    end
-    subgraph tests["tests/"]
-        testsuite["pytest suite\nmocks all external I/O except db.py's Spark tests"]
-    end
-
-    run --> ingest
-    run --> transcribe
-    run --> registry
-    run --> metrics
-    run --> db
-    tui --> run
-    tui --> db
-    registry --> base
-    registry --> extractive
-    registry --> entities
-    registry --> topics
-    registry --> abstractive
-    db --> co_occurrence
-    co_occurrence --> graph_load
+```
+src/
+  run.py          Command-line pipeline
+  tui.py          Terminal app
+  ingest.py       YouTube download
+  transcribe.py   Speech to text
+  metrics.py      Summary scores
+  db.py           Iceberg reads and writes
+  processors/     Topic, summary, and entity steps
+analysis/
+  co_occurrence.py  Entities that appear together across videos
+  graph_load.py     Loads those pairs into Neo4j
+scripts/          Benchmark and batch retry script
+tests/            pytest tests
+docs/             Benchmarks and demo gif
 ```
 
 ## Requirements
 
 - Python 3.11
-- Java 17 (Temurin/OpenJDK) — required by PySpark
-- [Ollama](https://ollama.com) running locally, with a model pulled
-  (default: `llama3.2:latest`)
-- `ffmpeg`
+- Java 17 (needed by PySpark)
+- ffmpeg
+- [Ollama](https://ollama.com) running locally
 
 ## Setup
 
 ```bash
 pip install -r requirements.txt
 python -m spacy download en_core_web_sm
-ollama pull llama3.2:latest   # if not already pulled
+ollama pull llama3.2:1b
 ```
 
 ## Usage
 
+Process one video, a playlist, or a file of URLs:
+
 ```bash
 python -m src.run --url "https://www.youtube.com/watch?v=<id>"
 python -m src.run --urls-file urls.txt
-
-# after processing multiple videos:
-python -m analysis.co_occurrence --min-videos 2 --top-n 30
-
-# then, to browse the co-occurrence graph in Neo4j (see Graph below):
-python -m analysis.graph_load
 ```
 
-### TUI
+Options: `--model-size` (Whisper model, default `tiny`), `--llm-model` (Ollama model, default `llama3.2:1b`), and `--topic-std-multiplier` (higher means fewer, longer topics).
+
+After you have processed a few videos, find entities that show up together:
+
+```bash
+python -m analysis.co_occurrence --min-videos 2 --top-n 30
+```
+
+### Terminal app
 
 ```bash
 pip install -e .
-podscope   # or: python -m src.tui
+podscope
 ```
 
-A terminal landing screen to paste a URL, watch progress, and browse history --
-launches instantly and runs the pipeline above in the background. From
-History, press Enter (or click a row) to open a per-video detail screen:
-segment/topic counts, average compression ratio and semantic similarity,
-top entities, and a time-ranged breakdown of every topic's summary.
+Paste a URL, watch the progress, and open History to see past videos. Press Enter on a video to see its topics, summaries, and top entities.
 
-### Graph
-
-`analysis/graph_load.py` mirrors `entities` and `co_occurrences` into Neo4j
-as `(:Entity)-[:CO_OCCURS_WITH]->(:Entity)`, for visual exploration:
+### Graph view
 
 ```bash
 docker compose up -d neo4j
-python -m analysis.co_occurrence   # populates co_occurrences first
+python -m analysis.co_occurrence
 python -m analysis.graph_load
 ```
 
-Then open [http://localhost:7474](http://localhost:7474) (login
-`neo4j` / `podscope-local`, from `docker-compose.yml`) and run:
+Open http://localhost:7474 and log in with `neo4j` / `podscope-local`. Then run:
 
 ```cypher
 MATCH (a)-[r:CO_OCCURS_WITH]->(b) RETURN a, r, b
 ```
 
-## Docker
+### Docker
 
-Runs the pipeline in a container against a host-run Ollama instance:
+This runs the pipeline in a container and uses Ollama on your host machine:
 
 ```bash
-YOUTUBE_URL="https://www.youtube.com/watch?v=<id>" docker-compose up
+YOUTUBE_URL="https://www.youtube.com/watch?v=<id>" docker compose up
 ```
 
 ## Tests
@@ -205,8 +110,11 @@ YOUTUBE_URL="https://www.youtube.com/watch?v=<id>" docker-compose up
 pytest tests/
 ```
 
-CI (`.github/workflows/ci.yml`) runs the full pytest suite and a
-`docker build` check on every push/PR to `main`.
+GitHub Actions runs the tests and a Docker build on every push and pull request to `main`.
+
+## Performance
+
+On a 16GB M-series MacBook, an 18-minute video takes about 4 minutes. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for details.
 
 ## License
 

@@ -10,15 +10,8 @@ class TopicSegmenter(NLPProcessor):
 
     def __init__(self, std_multiplier: float = 1.0):
         self._model = SentenceTransformer("all-MiniLM-L6-v2")
-        # ponytail: adaptive per-video threshold (mean + k*stdev of this
-        # video's own adjacent-segment distances) replaces a fixed 0.35
-        # cutoff. Whisper segments are short conversational utterances --
-        # measured on a real 70-min video, their adjacent-segment distances
-        # had a *median* of 0.80, so a fixed absolute 0.35 threshold flagged
-        # ~97% of segments as new topics (1726 topics for 1783 segments,
-        # i.e. barely any grouping at all). Self-calibrating to each video's
-        # own pacing instead of one global constant fixes that; on the same
-        # video this drops to ~136 topics.
+        # New topic when distance > mean + k*stdev of this video's own distances.
+        # A fixed 0.35 cutoff split a 70-min video into 1726 topics; this gives ~136.
         self.std_multiplier = std_multiplier
 
     def process(self, segments: list[dict]) -> list[dict]:

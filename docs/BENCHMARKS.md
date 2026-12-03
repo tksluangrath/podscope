@@ -71,10 +71,10 @@ which stopped a full model reload before every single segment's LLM call.
 
 ### Guardrails (memory, not speed)
 
-- `src/processors/abstractive.py`: `OLLAMA_RESIDENT_CEILING_GB = 6.0`,
-  checked every 20 segments via `ollama ps` (no sudo needed, unlike
-  `powermetrics`) -- raises `RuntimeError` with a clear message if
-  exceeded, rather than silently pressuring the rest of the machine.
+- `scripts/benchmark.py`: `OLLAMA_RESIDENT_CEILING_GB = 6.0`. The benchmark
+  polls `ollama ps` (no sudo needed, unlike `powermetrics`) and reports a
+  failure if Ollama's resident size goes over the ceiling. The pipeline
+  itself no longer checks this at run time.
 - `.env.example`: `OLLAMA_MAX_LOADED_MODELS=1` / `OLLAMA_NUM_PARALLEL=1` --
   operator-set env vars for `ollama serve` itself (our Python client can't
   set these per-request), so a stray concurrent run can't stack up

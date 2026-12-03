@@ -19,23 +19,16 @@ def _is_youtube_url(url: str) -> bool:
 
 
 def is_playlist_url(url: str) -> bool:
-    """True if url looks like a YouTube playlist URL (has a list= query
-    param). The one place this rule is defined -- src/run.py and
-    src/tui.py both call this instead of each keeping their own copy.
-    """
+    """True if url has a list= query param."""
     return "list=" in url
 
 
 def peek_video_id(url: str) -> str | None:
-    """Best-effort extraction of a video_id straight from the URL, with no
-    network call -- lets a caller skip a batch's already-processed videos
-    without paying for a full download first. Returns None on any URL shape
-    this can't confidently parse (caller should fall back to downloading and
-    letting download_audio's own info-dict id be authoritative).
-    """
+    """video_id from the URL with no network call, or None if unsure.
+    Lets a batch skip done videos before downloading."""
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if host in ("youtu.be",) or host.endswith(".youtu.be"):
+    if host == "youtu.be" or host.endswith(".youtu.be"):
         return parsed.path.lstrip("/") or None
     v = parse_qs(parsed.query).get("v")
     return v[0] if v else None
@@ -74,17 +67,8 @@ def download_audio(url: str, output_dir: str = "data/audio") -> tuple[str, str, 
 
 
 def expand_playlist(url: str) -> list[str]:
-    """Expand a YouTube playlist URL into its individual video URLs, without
-    downloading any audio. extract_flat skips resolving each entry through
-    a full extractor pass -- just enough metadata (each entry's id) to build
-    canonical watch URLs, which is all download_audio/peek_video_id need.
-
-    Returns:
-        Ordered list of https://www.youtube.com/watch?v=<id> URLs.
-
-    Raises:
-        RuntimeError: if the URL is not a YouTube URL, or if yt-dlp fails.
-    """
+    """Playlist URL -> ordered watch URLs, without downloading audio.
+    Raises RuntimeError if the URL isn't YouTube or yt-dlp fails."""
     if not _is_youtube_url(url):
         raise RuntimeError(f"Not a YouTube URL: {url}")
 

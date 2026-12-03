@@ -1,11 +1,5 @@
-"""Load entity co-occurrence data into Neo4j for graph visualization. Run
-manually/separately from src/run.py and analysis/co_occurrence.py, after
-co_occurrences has been computed -- reads the same Iceberg tables and
-mirrors them into Neo4j as (:Entity)-[:CO_OCCURS_WITH]->(:Entity), purely
-for visualization in Neo4j Browser. No automated tests for this file by
-design, same as co_occurrence.py -- verified via a manual runbook against
-a real warehouse + a running Neo4j container.
-"""
+"""Mirror the co-occurrence tables into Neo4j as (:Entity)-[:CO_OCCURS_WITH]->(:Entity)
+for viewing in Neo4j Browser. Run by hand after co_occurrence.py. No automated tests."""
 from __future__ import annotations
 
 import argparse
@@ -17,12 +11,8 @@ from src.db import build_spark, read_co_occurrences, read_entities
 
 
 def load_entities(driver: Driver, entities_df: DataFrame) -> int:
-    """MERGE one :Entity node per distinct entity_text. entity_text is the
-    join key co_occurrences already uses, so it's the node identity here
-    too. dropDuplicates keeps an arbitrary entity_type when the same text
-    was tagged under more than one type across segments -- fine for a
-    visualization label, not used for any downstream matching.
-    """
+    """MERGE one :Entity per distinct entity_text. If a text has several types,
+    an arbitrary one is kept (it's only a display label)."""
     rows = entities_df.select("entity_text", "entity_type").dropDuplicates(["entity_text"]).collect()
     rows = [{"text": r["entity_text"], "type": r["entity_type"]} for r in rows]
     with driver.session() as session:
@@ -36,9 +26,7 @@ def load_entities(driver: Driver, entities_df: DataFrame) -> int:
 
 
 def load_co_occurrences(driver: Driver, pairs_df: DataFrame) -> int:
-    """MERGE one CO_OCCURS_WITH relationship per (entity_a, entity_b) pair.
-    Requires load_entities to have run first so both endpoints exist.
-    """
+    """MERGE one CO_OCCURS_WITH edge per pair. Run load_entities first."""
     rows = [row.asDict() for row in pairs_df.collect()]
     with driver.session() as session:
         session.run(

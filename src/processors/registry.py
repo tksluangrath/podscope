@@ -1,4 +1,4 @@
-"""Central dispatch point: run every registered NLPProcessor over a batch of segments, keyed by processor name."""
+"""Runs every NLP processor over a batch of segments."""
 
 from src.processors.base import NLPProcessor
 from src.processors.extractive import ExtractiveSummarizer
@@ -18,21 +18,9 @@ def run_all(
     segments: list[dict],
     processors: list[NLPProcessor] | None = None,
 ) -> dict[str, list[dict]]:
-    """Run every processor in `processors` (defaults to the module-level
-    PROCESSORS) over segments, keyed by processor.name. The injectable
-    parameter exists so this section's tests can drive fake NLPProcessor
-    stubs without importing section-03/04 modules that don't exist yet —
-    the production call site (run_all(segments)) is unaffected.
-    Do not add a plugin-discovery/config-driven registry — a plain list is
-    the whole requirement at this project's scale (ponytail-audit finding).
-
-    One exception to "every processor gets the same raw segments": once
-    topic_segmenter has run, its topic_label is merged onto the segments
-    passed to abstractive_summary, so that processor can group segments by
-    topic instead of summarizing each raw ASR fragment (often a few words,
-    no surrounding context) in isolation. Only fires when both names are
-    present in `processors` -- fake-processor-only tests are unaffected.
-    """
+    """Run each processor over the segments, keyed by processor name.
+    `processors` is for tests. The abstractive step also gets each segment's
+    topic_label so it can summarize a whole topic at once."""
     procs = processors if processors is not None else PROCESSORS
     results: dict[str, list[dict]] = {}
     topics_by_id: dict[int, str] | None = None

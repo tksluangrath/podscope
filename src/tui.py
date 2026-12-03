@@ -1,14 +1,15 @@
-"""Terminal UI landing screen for the `podscope` command.
+"""Terminal UI for the `podscope` command.
 
-Launches instantly (no Spark/Ollama/spaCy import at module level) and shells
-out to `src/run.py` in a subprocess for the actual pipeline work -- see
-run_pipeline() for why subprocess instead of a direct import.
+Heavy imports (Spark, spaCy, Ollama) stay out of module level so it starts fast.
+The pipeline runs `src.run` in a subprocess so the UI never blocks.
 """
 
 from __future__ import annotations
 
 import logging
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -20,10 +21,7 @@ from textual.message import Message
 from textual.screen import Screen
 from textual.widgets import Button, DataTable, Footer, Input, ProgressBar, Static
 
-# ingest.py imports only yt_dlp -- no Spark/spaCy/Ollama -- ~0.1s, well
-# within the <2s cold-start budget, so it's safe at module level (unlike
-# src.run/src.db, which stay import-inside-handler-only).
-from src import ingest
+from src import ingest  # light import (yt_dlp only)
 
 Path("data/logs").mkdir(parents=True, exist_ok=True)
 logging.basicConfig(
@@ -46,8 +44,6 @@ def validate_url(url: str) -> tuple[bool, str]:
     if not url:
         return False, "Please enter a YouTube URL"
     if any(re.match(p, url) for p in YOUTUBE_PATTERNS):
-        # ingest.is_playlist_url is the one definition of "what counts as a
-        # playlist URL" -- src/run.py's CLI dispatch uses the same rule.
         return True, "playlist" if ingest.is_playlist_url(url) else "video"
     return False, "Must be a youtube.com or youtu.be URL"
 
@@ -58,13 +54,6 @@ class PipelineProgress(Message):
         super().__init__()
 
 
-class PipelineComplete(Message):
-    def __init__(self, url: str, video_id: str | None) -> None:
-        self.url = url
-        self.video_id = video_id
-        super().__init__()
-
-
 class PipelineFailed(Message):
     def __init__(self, reason: str) -> None:
         self.reason = reason
@@ -72,8 +61,7 @@ class PipelineFailed(Message):
 
 
 class EpisodeDone(Message):
-    """One PODSCOPE_EPISODE_DONE sentinel line, parsed from run.py's stdout
-    by run_pipeline (see EPISODE_DONE_RE below)."""
+    """One PODSCOPE_EPISODE_DONE line from run.py's output."""
 
     def __init__(self, index: int, total: int, video_id: str, ok: bool) -> None:
         self.index = index
@@ -83,12 +71,10 @@ class EpisodeDone(Message):
         super().__init__()
 
 
-class PlaylistComplete(Message):
-    def __init__(self, url: str, succeeded_video_ids: list[str], total: int, failed: int) -> None:
-        self.url = url
-        self.succeeded_video_ids = succeeded_video_ids
-        self.total = total
-        self.failed = failed
+class PipelineComplete(Message):
+    def __init__(self, headline: str, video_ids: list[str]) -> None:
+        self.headline = headline
+        self.video_ids = video_ids
         super().__init__()
 
 
@@ -96,7 +82,7 @@ EPISODE_DONE_RE = re.compile(r"PODSCOPE_EPISODE_DONE (\d+)/(\d+) (\S+) (ok|faile
 
 
 class HistoryScreen(Screen):
-    """State 7 -- lists processed videos. Reads Iceberg lazily, on_mount only."""
+    """Lists processed videos."""
 
     BINDINGS = [
         Binding("escape", "app.pop_screen", "back"),
@@ -138,8 +124,6 @@ class HistoryScreen(Screen):
         def render() -> None:
             table.add_columns("Title", "Processed At", "Video ID")
             for r in rows:
-                # row_key = video_id, so on_data_table_row_selected doesn't
-                # need to re-parse it back out of the displayed column text.
                 table.add_row(
                     r["title"] or "(untitled)", str(r["processed_at"]), r["video_id"], key=r["video_id"]
                 )
@@ -157,7 +141,7 @@ class HistoryScreen(Screen):
 
 
 class VideoDetailScreen(Screen):
-    """State 8 -- per-video detail: segment/entity stats, top entities, sample summaries."""
+    """Stats, top entities and topic summaries for one video."""
 
     BINDINGS = [
         Binding("escape", "app.pop_screen", "back"),
@@ -178,8 +162,6 @@ class VideoDetailScreen(Screen):
     def on_mount(self) -> None:
         self.load_detail()
 
-    # Topic list can run long on a busy video -- cap what's rendered so the
-    # screen stays scannable; the header says how many were left out.
     MAX_TOPICS_SHOWN = 30
 
     @work(thread=True)
@@ -194,23 +176,14 @@ class VideoDetailScreen(Screen):
             spark = db.build_spark("data/iceberg")
             try:
                 segs = db.read_segments(spark, self.video_id)
-                agg = segs.selectExpr(
-                    "count(*) as n",
-                    "count(distinct topic_label) as topics",
-                    "avg(compression_ratio) as avg_cr",
-                    "avg(semantic_similarity) as avg_sim",
-                ).collect()[0]
+                agg = _segment_stats(segs)
                 topic_rows = (
                     segs.groupBy("topic_label")
                     .agg(
                         F.min("start_time").alias("start"),
                         F.max("end_time").alias("end"),
                         F.count("*").alias("n"),
-                        # abstractive_summary produces one summary per topic
-                        # group -- every segment in the group already carries
-                        # the identical string, so first() is enough. A
-                        # collect_list().join() here previously repeated
-                        # that same string once per segment in the group.
+                        # every segment in a topic has the same summary
                         F.first("abs_summary").alias("summary"),
                     )
                     .orderBy("start")
@@ -233,9 +206,7 @@ class VideoDetailScreen(Screen):
 
         lines = [
             f"Segments: {agg['n']} · Topics: {agg['topics']}",
-            f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
-            if agg["avg_cr"] is not None and agg["avg_sim"] is not None
-            else "",
+            _avg_line(agg),
             "",
             "Top entities:",
         ]
@@ -253,13 +224,28 @@ class VideoDetailScreen(Screen):
         self.app.call_from_thread(status.update, "\n".join(lines))
 
 
+def _segment_stats(segs):
+    return segs.selectExpr(
+        "count(*) as n",
+        "count(distinct topic_label) as topics",
+        "avg(compression_ratio) as avg_cr",
+        "avg(semantic_similarity) as avg_sim",
+    ).collect()[0]
+
+
+def _avg_line(agg) -> str:
+    if agg["avg_cr"] is None or agg["avg_sim"] is None:
+        return ""
+    return f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
+
+
 def _fmt_time(seconds: float) -> str:
     m, s = divmod(int(seconds), 60)
     return f"{m}:{s:02d}"
 
 
 class PodscoreApp(App):
-    """Root app -- owns all state transitions for the landing screen."""
+    """Main screen: URL input, progress, and results."""
 
     TITLE = "podscope"
     BINDINGS = [
@@ -269,7 +255,7 @@ class PodscoreApp(App):
         Binding("escape", "cancel", "cancel", show=False),
     ]
 
-    # Catppuccin Mocha -- matches github.com/santifer/career-ops' dashboard theme.
+    # Catppuccin Mocha colors
     DEFAULT_CSS = """
     Screen {
         align: center middle;
@@ -305,12 +291,12 @@ class PodscoreApp(App):
     .error { color: #f38ba8; }
     .success { color: #a6e3a1; }
     #buttons Button { margin-right: 1; }
+    .hidden { display: none; }
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._url_kind: str | None = None
-        self._current_url: str | None = None
         self._start_time: float = 0.0
         self._phase: str = ""
         self._timer = None
@@ -320,15 +306,7 @@ class PodscoreApp(App):
             with Horizontal(id="header-bar"):
                 yield Static("PODSCOPE", classes="title")
                 yield Static("multi-video nlp pipeline · v0.1.0", classes="subtitle")
-            with Vertical(id="idle-panel"):
-                yield Static("Paste a YouTube URL below, then press Enter", classes="muted")
-                with Vertical(id="input-row"):
-                    yield Input(placeholder="https://www.youtube.com/watch?v=...", id="url-input")
-                    yield Static("", id="input-error", classes="error")
-                with Horizontal(id="buttons"):
-                    yield Button("Analyze", id="btn-analyze", variant="primary")
-                    yield Button("History", id="btn-history")
-                    yield Button("Quit", id="btn-quit")
+            yield _idle_panel()
         yield Footer()
 
     def on_mount(self) -> None:
@@ -355,11 +333,8 @@ class PodscoreApp(App):
         elif event.button.id == "btn-quit":
             self.exit()
         elif event.button.id == "btn-cancel":
-            self.workers.cancel_all()
-            await self._reset_to_idle()
-        elif event.button.id == "btn-retry":
-            await self._reset_to_idle()
-        elif event.button.id == "btn-analyze-another":
+            await self.action_cancel()
+        elif event.button.id in ("btn-retry", "btn-analyze-another"):
             await self._reset_to_idle()
 
     async def _try_submit(self, url: str) -> None:
@@ -370,7 +345,6 @@ class PodscoreApp(App):
             return
         error.update("")
         self._url_kind = kind
-        self._current_url = url
         await self._start_running(url)
 
     # -- RUNNING ----------------------------------------------------------
@@ -383,24 +357,17 @@ class PodscoreApp(App):
         self._phase = "Starting up"
         self._last_download_ts = 0.0
 
-        if self._url_kind == "playlist":
-            panel = Vertical(
-                Static(f'Playlist: "{url}"'),
+        is_playlist = self._url_kind == "playlist"
+        await shell.mount(
+            Vertical(
+                Static(f'{"Playlist" if is_playlist else "Processing"}: "{url}"'),
                 Static("", id="step-line", classes="accent"),
-                VerticalScroll(id="episode-rows"),
+                VerticalScroll(id="episode-rows", classes="" if is_playlist else "hidden"),
                 ProgressBar(id="progress-bar", show_eta=False),
                 Horizontal(Button("Cancel", id="btn-cancel")),
                 id="progress-panel",
             )
-        else:
-            panel = Vertical(
-                Static(f'Processing: "{url}"'),
-                Static("", id="step-line", classes="accent"),
-                ProgressBar(id="progress-bar", show_eta=False),
-                Horizontal(Button("Cancel", id="btn-cancel")),
-                id="progress-panel",
-            )
-        await shell.mount(panel)
+        )
         self.query_one("#progress-bar", ProgressBar).update(total=None)
         self._render_step_line()
         self._timer = self.set_interval(1.0, self._render_step_line)
@@ -424,21 +391,6 @@ class PodscoreApp(App):
 
     @work(exclusive=True, thread=True)
     def run_pipeline(self, url: str, kind: str) -> None:
-        # Imported here, not at module level -- subprocess isolates the
-        # Spark JVM / Ollama calls in a child process so the TUI's own
-        # event loop never blocks on their ~8s startup cost. --url auto-
-        # detects playlist vs. video (same rule as validate_url), so no
-        # separate CLI flag/subprocess branch is needed here either.
-        import subprocess
-        import sys
-
-        def peek_video_id() -> str | None:
-            try:
-                return ingest.peek_video_id(url)
-            except Exception:
-                log.exception("peek_video_id failed for %s", url)
-                return None
-
         succeeded: list[str] = []
         episode_total = 0
         episode_failed = 0
@@ -470,9 +422,14 @@ class PodscoreApp(App):
             process.wait()
             if process.returncode == 0:
                 if kind == "playlist":
-                    self.post_message(PlaylistComplete(url, succeeded, episode_total, episode_failed))
+                    headline = (
+                        f"✓ Complete — {len(succeeded)}/{episode_total} episodes succeeded "
+                        f"({episode_failed} failed)"
+                    )
+                    self.post_message(PipelineComplete(headline, succeeded))
                 else:
-                    self.post_message(PipelineComplete(url, peek_video_id()))
+                    video_id = ingest.peek_video_id(url)
+                    self.post_message(PipelineComplete(f'✓ Complete — "{url}"', [video_id] if video_id else []))
             else:
                 log.error(
                     "run.py exited with code %s. Last output:\n%s",
@@ -485,10 +442,7 @@ class PodscoreApp(App):
             self.post_message(PipelineFailed(str(e)))
 
     def on_pipeline_progress(self, message: PipelineProgress) -> None:
-        # run.py's own output is raw print()/Spark/yt-dlp log noise, not a
-        # step protocol -- classify the few lines that mean something
-        # instead of surfacing truncated garbage to the user. Full raw
-        # output is still captured in data/logs/tui.log for diagnosis.
+        # Most output is Spark/yt-dlp noise; only these lines change the status.
         text = message.line
         if "[download]" in text:
             self._phase = "Downloading audio"
@@ -498,10 +452,7 @@ class PodscoreApp(App):
         self._render_step_line()
 
     async def on_episode_done(self, message: EpisodeDone) -> None:
-        # Episodes are processed strictly in order by process_playlist, one
-        # at a time -- so the row right after the one this sentinel just
-        # completed is always the one now running. No separate "started"
-        # sentinel needed for that inference.
+        # Episodes run in order, so the next row is the one now running.
         rows = self.query_one("#episode-rows", VerticalScroll)
         if not rows.children:
             await rows.mount_all(
@@ -532,10 +483,9 @@ class PodscoreApp(App):
     async def on_pipeline_complete(self, message: PipelineComplete) -> None:
         self._stop_timer()
         await self.query_one("#progress-panel").remove()
-        shell = self.query_one("#shell", Vertical)
-        await shell.mount(
+        await self.query_one("#shell", Vertical).mount(
             Vertical(
-                Static(f'✓ Complete — "{message.url}"', classes="success"),
+                Static(message.headline, classes="success"),
                 Static("", id="result-body", classes="muted"),
                 Horizontal(
                     Button("Analyze Another", id="btn-analyze-another"),
@@ -545,59 +495,21 @@ class PodscoreApp(App):
                 id="result-panel",
             )
         )
-        if message.video_id:
-            self.load_result_stats(message.video_id)
+        if message.video_ids:
+            self.load_result_stats(message.video_ids)
         else:
-            self.query_one("#result-body", Static).update("Video processed.")
-
-    async def on_playlist_complete(self, message: PlaylistComplete) -> None:
-        self._stop_timer()
-        await self.query_one("#progress-panel").remove()
-        shell = self.query_one("#shell", Vertical)
-        succeeded = len(message.succeeded_video_ids)
-        await shell.mount(
-            Vertical(
-                Static(
-                    f"✓ Complete — {succeeded}/{message.total} episodes succeeded "
-                    f"({message.failed} failed)",
-                    classes="success",
-                ),
-                Static("", id="result-body", classes="muted"),
-                Horizontal(
-                    Button("Analyze Another", id="btn-analyze-another"),
-                    Button("View in History", id="btn-history"),
-                    Button("Quit", id="btn-quit"),
-                ),
-                id="result-panel",
-            )
-        )
-        if message.succeeded_video_ids:
-            self.load_result_stats(message.succeeded_video_ids)
-        else:
-            self.query_one("#result-body", Static).update(
-                "No episodes completed successfully -- see data/logs/tui.log."
-            )
+            self.query_one("#result-body", Static).update("No video stats available -- see data/logs/tui.log.")
 
     @work(thread=True)
-    def load_result_stats(self, video_ids: str | list[str]) -> None:
-        # Accepts either one video_id (single-video run) or a list (playlist
-        # run, aggregated across every episode that succeeded) -- one query
-        # shape for both instead of a parallel single-video-only path.
+    def load_result_stats(self, ids: list[str]) -> None:
         from src import db
-
-        ids = [video_ids] if isinstance(video_ids, str) else video_ids
 
         try:
             spark = db.build_spark("data/iceberg")
             try:
                 all_segs = db.read_segments(spark)
                 segs = all_segs.filter(all_segs.video_id.isin(ids))
-                agg = segs.selectExpr(
-                    "count(*) as n",
-                    "count(distinct topic_label) as topics",
-                    "avg(compression_ratio) as avg_cr",
-                    "avg(semantic_similarity) as avg_sim",
-                ).collect()[0]
+                agg = _segment_stats(segs)
                 divergent = (
                     segs.filter("semantic_similarity is not null")
                     .orderBy("semantic_similarity")
@@ -623,9 +535,7 @@ class PodscoreApp(App):
 
         lines = [
             f"Segments: {agg['n']} · Topics: {agg['topics']} · Entities: {n_entities} unique",
-            f"Avg compression ratio: {agg['avg_cr']:.2f} · Avg semantic similarity: {agg['avg_sim']:.2f}"
-            if agg["avg_cr"] is not None and agg["avg_sim"] is not None
-            else "",
+            _avg_line(agg),
         ]
         if divergent:
             d = divergent[0]
@@ -662,28 +572,27 @@ class PodscoreApp(App):
                 await self.query_one(panel_id).remove()
             except Exception:
                 pass
-        shell = self.query_one("#shell", Vertical)
-        try:
-            self.query_one("#idle-panel")
-        except Exception:
-            await shell.mount(
-                Vertical(
-                    Static("Paste a YouTube URL below, then press Enter", classes="muted"),
-                    Vertical(
-                        Input(placeholder="https://www.youtube.com/watch?v=...", id="url-input"),
-                        Static("", id="input-error", classes="error"),
-                        id="input-row",
-                    ),
-                    Horizontal(
-                        Button("Analyze", id="btn-analyze", variant="primary"),
-                        Button("History", id="btn-history"),
-                        Button("Quit", id="btn-quit"),
-                        id="buttons",
-                    ),
-                    id="idle-panel",
-                )
-            )
+        if not self.query("#idle-panel"):
+            await self.query_one("#shell", Vertical).mount(_idle_panel())
         self.query_one("#url-input", Input).focus()
+
+
+def _idle_panel() -> Vertical:
+    return Vertical(
+        Static("Paste a YouTube URL below, then press Enter", classes="muted"),
+        Vertical(
+            Input(placeholder="https://www.youtube.com/watch?v=...", id="url-input"),
+            Static("", id="input-error", classes="error"),
+            id="input-row",
+        ),
+        Horizontal(
+            Button("Analyze", id="btn-analyze", variant="primary"),
+            Button("History", id="btn-history"),
+            Button("Quit", id="btn-quit"),
+            id="buttons",
+        ),
+        id="idle-panel",
+    )
 
 
 def main() -> None:
